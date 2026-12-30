@@ -48,6 +48,7 @@ use crate::client::{CredentialProvider, crypto_provider};
 use crate::retry::{MultipartRetry, RetryPolicy};
 pub use credential::{AzureAccessKey, AzureAuthorizer, authority_hosts};
 
+mod arrow_list;
 mod builder;
 mod client;
 mod credential;
@@ -708,5 +709,107 @@ mod tests {
             builder.get_config_value(&AzureConfigKey::Token).unwrap(),
             azure_storage_token
         );
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn test_azure_arrow_list_negotiation_and_hns_fallback() {
+        use crate::client::mock_server::MockServer;
+        use base64::Engine;
+        use base64::prelude::BASE64_STANDARD;
+        use http::{Response, StatusCode};
+        use std::sync::atomic::Ordering;
+
+        let server = MockServer::new().await;
+        let store = MicrosoftAzureBuilder::new()
+            .with_account("acct")
+            .with_container_name("fs")
+            .with_endpoint(server.url().to_string())
+            .with_allow_http(true)
+            .with_skip_signature(true)
+            .with_arrow_listing(true)
+            .build()
+            .unwrap();
+
+        let arrow_bytes = BASE64_STANDARD
+            .decode(arrow_list::tests::PYARROW_LIST_BLOBS_B64)
+            .unwrap();
+        let xml_page2 = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>"#,
+            r#"<Blob><Name>dir/b.parquet</Name><Properties>"#,
+            r#"<Last-Modified>Thu, 01 Jan 2026 12:00:01 GMT</Last-Modified>"#,
+            r#"<Content-Length>99</Content-Length><Content-Type>application/octet-stream</Content-Type>"#,
+            r#"</Properties></Blob></Blobs><NextMarker /></EnumerationResults>"#
+        );
+
+        // Page 1: server responds with Arrow IPC stream (2026-06-06) + NextMarker="tok_page2"
+        let b1 = arrow_bytes.clone();
+        server.push_fn(move |req| {
+            assert_eq!(req.headers().get("x-ms-version").unwrap(), "2026-06-06");
+            assert_eq!(
+                req.headers().get("accept").unwrap(),
+                "application/vnd.apache.arrow.stream,application/xml"
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/vnd.apache.arrow.stream")
+                .body(b1.clone())
+                .unwrap()
+        });
+        // Page 2: simulate HNS / XML response on same RTT -> flips sticky flag to false
+        server.push_fn(move |req| {
+            assert!(req.uri().query().unwrap().contains("marker=tok_page2"));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/xml")
+                .body(xml_page2.as_bytes().to_vec())
+                .unwrap()
+        });
+
+        let items: Vec<ObjectMeta> = store
+            .list(Some(&Path::from("dir")))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].location, Path::from("dir/offset.txt"));
+        assert_eq!(items[1].location, Path::from("dir/a.parquet"));
+        assert_eq!(items[2].location, Path::from("dir/b.parquet"));
+        assert!(
+            !store
+                .client
+                .config()
+                .arrow_list_supported
+                .load(Ordering::Relaxed)
+        );
+
+        // Next list skips Arrow Accept/2026-06-06 headers completely
+        server.push_fn(move |req| {
+            let accept = req
+                .headers()
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(!accept.contains("arrow"));
+            assert_ne!(
+                req.headers()
+                    .get("x-ms-version")
+                    .and_then(|v| v.to_str().ok()),
+                Some("2026-06-06")
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/xml")
+                .body(xml_page2.as_bytes().to_vec())
+                .unwrap()
+        });
+        let again: Vec<ObjectMeta> = store
+            .list(Some(&Path::from("dir")))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(again.len(), 1);
+
+        server.shutdown().await;
     }
 }

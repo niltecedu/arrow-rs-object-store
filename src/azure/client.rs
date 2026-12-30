@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::arrow_list::{ARROW_LIST_VERSION, ARROW_STREAM_MIME, parse_arrow_list_blobs};
 use super::credential::AzureCredential;
 use crate::azure::credential::*;
 use crate::azure::{AzureCredentialProvider, STORE};
@@ -46,12 +47,13 @@ use bytes::{Buf, Bytes};
 use chrono::{DateTime, Utc};
 use http::{
     HeaderName, Method,
-    header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, IF_MATCH, IF_NONE_MATCH},
+    header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, IF_MATCH, IF_NONE_MATCH},
 };
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -195,6 +197,7 @@ pub(crate) struct AzureConfig {
     pub is_emulator: bool,
     pub skip_signature: bool,
     pub disable_tagging: bool,
+    pub arrow_list_supported: AtomicBool,
     pub client_options: ClientOptions,
     pub encryption_headers: AzureEncryptionHeaders,
 }
@@ -1148,28 +1151,146 @@ impl ListClient for Arc<AzureClient> {
         }
 
         let sensitive = self.config.is_sensitive(&credential);
+        let negotiate_arrow = opts.delimiter.is_none()
+            && !self.config.is_emulator
+            && self.config.arrow_list_supported.load(Ordering::Relaxed);
 
-        let response = self
-            .client
-            .get(url.as_str())
-            .extensions(opts.extensions)
-            .query(&query)
-            .with_azure_authorization(self.crypto(), &credential, &self.config.account)?
-            .retryable(&self.config.retry_config)
-            .sensitive(sensitive)
-            .send()
-            .await
-            .map_err(|source| Error::ListRequest {
-                source,
-                path: prefix.unwrap_or_default().to_string(),
-            })?;
+        let response = if negotiate_arrow {
+            let arrow_res = self
+                .client
+                .get(url.as_str())
+                .extensions(opts.extensions.clone())
+                .query(&query)
+                .header(
+                    ACCEPT,
+                    HeaderValue::from_static("application/vnd.apache.arrow.stream,application/xml"),
+                )
+                .with_azure_version(ARROW_LIST_VERSION)
+                .with_azure_authorization(self.crypto(), &credential, &self.config.account)?
+                .retryable(&self.config.retry_config)
+                .sensitive(sensitive)
+                .send()
+                .await;
+
+            match arrow_res {
+                Ok(resp) => resp,
+                Err(err)
+                    if matches!(
+                        err.status().map(|s| s.as_u16()),
+                        Some(400 | 406 | 415 | 501)
+                    ) =>
+                {
+                    self.config
+                        .arrow_list_supported
+                        .store(false, Ordering::Relaxed);
+                    self.client
+                        .get(url.as_str())
+                        .extensions(opts.extensions.clone())
+                        .query(&query)
+                        .with_azure_authorization(self.crypto(), &credential, &self.config.account)?
+                        .retryable(&self.config.retry_config)
+                        .sensitive(sensitive)
+                        .send()
+                        .await
+                        .map_err(|source| Error::ListRequest {
+                            source,
+                            path: prefix.unwrap_or_default().to_string(),
+                        })?
+                }
+                Err(source) => {
+                    return Err(Error::ListRequest {
+                        source,
+                        path: prefix.unwrap_or_default().to_string(),
+                    }
+                    .into());
+                }
+            }
+        } else {
+            self.client
+                .get(url.as_str())
+                .extensions(opts.extensions.clone())
+                .query(&query)
+                .with_azure_authorization(self.crypto(), &credential, &self.config.account)?
+                .retryable(&self.config.retry_config)
+                .sensitive(sensitive)
+                .send()
+                .await
+                .map_err(|source| Error::ListRequest {
+                    source,
+                    path: prefix.unwrap_or_default().to_string(),
+                })?
+        };
 
         let (parts, body) = response.into_parts();
+        let is_arrow_stream = negotiate_arrow
+            && parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(ARROW_STREAM_MIME));
 
         let response = body
             .bytes()
             .await
             .map_err(|source| Error::ListResponseBody { source })?;
+
+        if is_arrow_stream {
+            match parse_arrow_list_blobs(&response, prefix, opts.offset.as_deref()) {
+                Ok((mut result, token)) => {
+                    result.extensions = parts.extensions;
+                    return Ok(PaginatedListResult {
+                        result,
+                        page_token: token,
+                    });
+                }
+                Err(_) => {
+                    self.config
+                        .arrow_list_supported
+                        .store(false, Ordering::Relaxed);
+                    let fallback = self
+                        .client
+                        .get(url.as_str())
+                        .extensions(opts.extensions)
+                        .query(&query)
+                        .with_azure_authorization(self.crypto(), &credential, &self.config.account)?
+                        .retryable(&self.config.retry_config)
+                        .sensitive(sensitive)
+                        .send()
+                        .await
+                        .map_err(|source| Error::ListRequest {
+                            source,
+                            path: prefix.unwrap_or_default().to_string(),
+                        })?;
+                    let (fb_parts, fb_body) = fallback.into_parts();
+                    let fb_bytes = fb_body
+                        .bytes()
+                        .await
+                        .map_err(|source| Error::ListResponseBody { source })?;
+                    let mut fb_xml: ListResultInternal =
+                        quick_xml::de::from_reader(fb_bytes.reader())
+                            .map_err(|source| Error::InvalidListResponse { source })?;
+                    let token = fb_xml.next_marker.take().filter(|x| !x.is_empty());
+                    if let Some(offset) = &opts.offset
+                        && let Some(first) = fb_xml.blobs.blobs.first()
+                        && first.name == *offset
+                    {
+                        fb_xml.blobs.blobs.remove(0);
+                    }
+                    let mut result = to_list_result(fb_xml, prefix)?;
+                    result.extensions = fb_parts.extensions;
+                    return Ok(PaginatedListResult {
+                        result,
+                        page_token: token,
+                    });
+                }
+            }
+        } else if negotiate_arrow {
+            // HNS accounts return 200 OK application/xml in the exact same RTT.
+            self.config
+                .arrow_list_supported
+                .store(false, Ordering::Relaxed);
+        }
 
         let mut response: ListResultInternal = quick_xml::de::from_reader(response.reader())
             .map_err(|source| Error::InvalidListResponse { source })?;
@@ -1622,6 +1743,7 @@ mod tests {
             is_emulator: false,
             skip_signature: false,
             disable_tagging: false,
+            arrow_list_supported: AtomicBool::new(false),
             client_options: Default::default(),
             encryption_headers: Default::default(),
         };
@@ -1733,6 +1855,7 @@ mod tests {
             is_emulator: false,
             skip_signature: false,
             disable_tagging: false,
+            arrow_list_supported: AtomicBool::new(false),
             client_options: Default::default(),
             encryption_headers: AzureEncryptionHeaders::try_new(
                 None,

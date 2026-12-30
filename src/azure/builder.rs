@@ -192,6 +192,8 @@ pub struct MicrosoftAzureBuilder {
     use_fabric_endpoint: ConfigValue<bool>,
     /// When set to true, skips tagging objects
     disable_tagging: ConfigValue<bool>,
+    /// When set to true, negotiates Azure 2026-06-06 Apache Arrow IPC List Blobs responses
+    use_arrow_listing: ConfigValue<bool>,
     /// Fabric token service url
     fabric_token_service_url: Option<String>,
     /// Fabric workload host
@@ -317,6 +319,13 @@ pub enum AzureConfigKey {
     /// - `azure_use_fabric_endpoint`
     /// - `use_fabric_endpoint`
     UseFabricEndpoint,
+
+    /// Opt-in to negotiating Azure `2026-06-06` Apache Arrow IPC `List Blobs` responses
+    ///
+    /// Supported keys:
+    /// - `azure_use_arrow_listing`
+    /// - `use_arrow_listing`
+    UseArrowListing,
 
     /// Endpoint to request a imds managed identity token
     ///
@@ -451,6 +460,7 @@ impl AsRef<str> for AzureConfigKey {
             Self::Token => "azure_storage_token",
             Self::UseEmulator => "azure_storage_use_emulator",
             Self::UseFabricEndpoint => "azure_use_fabric_endpoint",
+            Self::UseArrowListing => "azure_use_arrow_listing",
             Self::Endpoint => "azure_storage_endpoint",
             Self::MsiEndpoint => "azure_msi_endpoint",
             Self::ObjectId => "azure_object_id",
@@ -510,6 +520,7 @@ impl FromStr for AzureConfigKey {
             "azure_msi_resource_id" | "msi_resource_id" => Ok(Self::MsiResourceId),
             "azure_federated_token_file" | "federated_token_file" => Ok(Self::FederatedTokenFile),
             "azure_use_fabric_endpoint" | "use_fabric_endpoint" => Ok(Self::UseFabricEndpoint),
+            "azure_use_arrow_listing" | "use_arrow_listing" => Ok(Self::UseArrowListing),
             "azure_use_azure_cli" | "use_azure_cli" => Ok(Self::UseAzureCli),
             "azure_skip_signature" | "skip_signature" => Ok(Self::SkipSignature),
             "azure_container_name" | "container_name" => Ok(Self::ContainerName),
@@ -638,6 +649,7 @@ impl MicrosoftAzureBuilder {
             AzureConfigKey::UseEmulator => self.use_emulator.parse(value),
             AzureConfigKey::Endpoint => self.endpoint = Some(value.into()),
             AzureConfigKey::UseFabricEndpoint => self.use_fabric_endpoint.parse(value),
+            AzureConfigKey::UseArrowListing => self.use_arrow_listing.parse(value),
             AzureConfigKey::Client(key) => {
                 self.client_options = self.client_options.with_config(key, value)
             }
@@ -680,6 +692,7 @@ impl MicrosoftAzureBuilder {
             AzureConfigKey::Token => self.bearer_token.clone(),
             AzureConfigKey::UseEmulator => Some(self.use_emulator.to_string()),
             AzureConfigKey::UseFabricEndpoint => Some(self.use_fabric_endpoint.to_string()),
+            AzureConfigKey::UseArrowListing => Some(self.use_arrow_listing.to_string()),
             AzureConfigKey::Endpoint => self.endpoint.clone(),
             AzureConfigKey::MsiEndpoint => self.msi_endpoint.clone(),
             AzureConfigKey::ObjectId => self.object_id.clone(),
@@ -972,6 +985,14 @@ impl MicrosoftAzureBuilder {
     /// Sets the endpoint for acquiring managed identity token
     pub fn with_msi_endpoint(mut self, msi_endpoint: impl Into<String>) -> Self {
         self.msi_endpoint = Some(msi_endpoint.into());
+        self
+    }
+
+    /// Opt in to Azure `2026-06-06` Apache Arrow IPC `List Blobs` negotiation
+    ///
+    /// Falls back transparently to XML on HNS accounts, emulators, or unsupported endpoints.
+    pub fn with_arrow_listing(mut self, use_arrow_listing: bool) -> Self {
+        self.use_arrow_listing = use_arrow_listing.into();
         self
     }
 
@@ -1322,12 +1343,16 @@ impl MicrosoftAzureBuilder {
                 },
             )?;
 
+        let arrow_list_supported =
+            std::sync::atomic::AtomicBool::new(!is_emulator && self.use_arrow_listing.get()?);
+
         let config = AzureConfig {
             account,
             is_emulator,
             skip_signature: self.skip_signature.get()?,
             container,
             disable_tagging: self.disable_tagging.get()?,
+            arrow_list_supported,
             retry_config: self.retry_config,
             client_options: self.client_options,
             service: storage_url,
